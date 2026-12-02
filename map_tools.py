@@ -114,6 +114,9 @@ class OpenPhotoMapTool(QgsMapTool):
             
             if photo_path and lon is not None and lat is not None and direction is not None:
                 
+                # Provide context (iface + layer) for Prev/Next navigation
+                self.plugin.photo_edit_dlg.set_context(self.plugin.iface, self.plugin.photo_layer)
+                
                 self.plugin.photo_edit_dlg.display_photo_and_metadata(
                     feat_id, 
                     photo_path, 

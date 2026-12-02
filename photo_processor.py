@@ -10,7 +10,7 @@ Handles photo import and processing operations.
 
 import os
 from qgis.PyQt.QtWidgets import QApplication
-from qgis.core import Qgis
+from qgis.core import Qgis, QgsMessageLog
 from .progress_status_dialog import ProgressStatusDialog
 
 
@@ -65,6 +65,37 @@ class PhotoProcessor:
                 svg_icon_for_feature = self._resolve_svg_icon(photo['direction'])
                 self.layer_manager.add_point_to_map(photo_layer, photo['lat'], photo['lon'], photo['path'], photo['direction'], is_visible, group_name, '', photo_time, svg_icon_filename=svg_icon_for_feature)
             return
+
+        # --- DUPLICATE CHECK: skip photos already present in the layer ---
+        existing_paths = self.layer_manager.get_existing_photo_paths(photo_layer)
+        if existing_paths:
+            def _norm(p):
+                return os.path.normcase(os.path.normpath(p))
+            existing_normalized = {_norm(p) for p in existing_paths}
+
+            new_filepaths = []
+            duplicate_count = 0
+            for filepath in filepaths:
+                if _norm(filepath) in existing_normalized:
+                    duplicate_count += 1
+                else:
+                    new_filepaths.append(filepath)
+
+            if duplicate_count > 0:
+                QgsMessageLog.logMessage(
+                    f"[DUPLICATE] Ignored {duplicate_count} duplicate photo(s) already in layer",
+                    'Photo Plugin', Qgis.Info
+                )
+
+            filepaths = new_filepaths
+
+            if not filepaths:
+                if hasattr(dlg, 'set_import_status'):
+                    dlg.set_import_status(
+                        True,
+                        f"No new photos to import ({duplicate_count} duplicate(s) ignored(s))."
+                    )
+                return
 
         # Get the group name from the dialog
         group_name = dlg.get_group_name() if hasattr(dlg, 'get_group_name') else ''

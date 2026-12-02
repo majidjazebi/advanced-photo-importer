@@ -55,6 +55,11 @@ except ImportError:
 from .Advanced_Photo_Importer_dialog import AdvancedPhotoImporterDialog
 from .Photo_Edit_Dialog import PhotoEditDialog
 
+try:
+    from qgis.gui import QgsMapLayerComboBox
+except ImportError:
+    QgsMapLayerComboBox = None
+
 # Import modular components
 from .photo_list_widgets import PhotoListManager
 from .map_tools import OpenPhotoMapTool
@@ -101,11 +106,13 @@ class AdvancedPhotoImporter:
 
         self.click_tolerance_m = 5.0
         self.layer_save_path = None  # NEW: Layer save location
+        self.use_existing_layer = False  # NEW: Use an existing QGIS layer instead of a file
+        self.selected_loader_layer = None  # NEW: Reference to the selected loader layer
 
         self.photo_toolbar = None
 
         # --- NEW DIALOG INSTANCE ---
-        self.photo_edit_dlg = PhotoEditDialog()
+        self.photo_edit_dlg = PhotoEditDialog(iface=self.iface)
         self.photo_edit_dlg.metadata_updated.connect(self.update_feature_metadata)
         self.photo_edit_dlg.visibility_changed.connect(self.update_feature_visibility)
         self.photo_edit_dlg.label_text_updated.connect(self.update_feature_label_text)
@@ -129,7 +136,13 @@ class AdvancedPhotoImporter:
         self.open_photo_tool = None
         self.dlg = None
         self.photo_list_manager = None
+        self.ui_manager = None  # Initialized in run() when dialog is first opened
 
+        QgsMessageLog.logMessage(
+            f"__init__ - first_start: {self.first_start}",
+            "Advanced Photo Importer", Qgis.Info,
+            )
+            
     def tr(self, message):
         """Get the translation for a string using Qt translation API."""
         return QCoreApplication.translate('AdvancedPhotoImporter', message)
@@ -219,6 +232,11 @@ class AdvancedPhotoImporter:
         
         # Connect to layer styleChanged signal to sync label settings
         QgsProject.instance().layerWillBeRemoved.connect(self._on_layer_removed)
+        
+        QgsMessageLog.logMessage(
+            f"initGui - first_start: {self.first_start}",
+            "Advanced Photo Importer", Qgis.Info,
+            )
 
     def _on_layer_removed(self, layer_id):
         """Clear photo list and disconnect from signals when photo layer is removed."""
@@ -609,7 +627,10 @@ class AdvancedPhotoImporter:
 
     def run(self):
         """Run method that performs all the real work and shows the dialog."""
-        
+        QgsMessageLog.logMessage(
+            f"run - first_start: {self.first_start}",
+            "Advanced Photo Importer", Qgis.Info,
+            )
         # --- DETECT EXISTING PHOTO LAYER ON FIRST RUN (before dialog creation) ---
         if self.first_start is True:
             self._detect_existing_photo_layer()
@@ -618,8 +639,12 @@ class AdvancedPhotoImporter:
             self.first_start = False
 
             self.dlg = AdvancedPhotoImporterDialog(plugin_dir=self.plugin_dir,
-                                                 parent=self.iface.mainWindow(),
-                                                 initial_tolerance=self.click_tolerance_m)
+                                                  parent=self.iface.mainWindow(),
+                                                  initial_tolerance=self.click_tolerance_m)
+
+            # Refresh loader layer combo with current project layers
+            if hasattr(self.dlg, 'refresh_loader_layers'):
+                self.dlg.refresh_loader_layers()
 
             # --- INITIALIZE PHOTO LIST MANAGER ---
             self.photo_list_manager = PhotoListManager(self.iface, self.photo_layer, self.dlg, self.date_time_filter)
@@ -679,6 +704,18 @@ class AdvancedPhotoImporter:
             # Connect save location button (NEW)
             if hasattr(self.dlg, 'pushButton_browse_save_location'):
                 self.dlg.pushButton_browse_save_location.clicked.connect(self.select_layer_save_location)
+
+            # Connect loader layer buttons
+            if hasattr(self.dlg, 'pushButton_select_loader_layer'):
+                self.dlg.pushButton_select_loader_layer.clicked.connect(self.select_existing_photo_layer)
+            if hasattr(self.dlg, 'pushButton_reset_loader'):
+                self.dlg.pushButton_reset_loader.clicked.connect(self.reset_loader_selection)
+
+            # Connect loader layer signals
+            if hasattr(self.dlg, 'loader_layer_validated'):
+                self.dlg.loader_layer_validated.connect(self.select_existing_photo_layer)
+            if hasattr(self.dlg, 'loader_selection_reset'):
+                self.dlg.loader_selection_reset.connect(self.reset_loader_selection)
 
             if hasattr(self.dlg, 'pushButton_browse_output'):
                 self.dlg.pushButton_browse_output.clicked.connect(self.select_output_shapefile)
@@ -743,6 +780,10 @@ class AdvancedPhotoImporter:
                 # Sync settings from detected layer to dialog controls
                 self._sync_label_settings_from_layer()
                 QgsMessageLog.logMessage("[RUN] Settings synced from layer to dialog", 'Photo Plugin', Qgis.Info)
+
+        # Refresh loader layers each time the dialog is shown
+        if self.dlg and hasattr(self.dlg, 'refresh_loader_layers'):
+            self.dlg.refresh_loader_layers()
 
         self.dlg.show()
         self.dlg.exec()
@@ -883,26 +924,143 @@ class AdvancedPhotoImporter:
                 level=Qgis.Success,
                 duration=3
             )
+
+            # Disable loader layer selection when a save location is chosen
+            self.use_existing_layer = False
+            self.selected_loader_layer = None
+            if hasattr(self.dlg, 'comboBox_loader_layer'):
+                self.dlg.comboBox_loader_layer.setEnabled(False)
+            if hasattr(self.dlg, 'pushButton_select_loader_layer'):
+                self.dlg.pushButton_select_loader_layer.setEnabled(False)
     
     def check_layer_save_location(self):
-        """Check if layer save location is set. Returns True if set, False otherwise."""
-        if not self.layer_save_path:
+        """Check if layer save location is set OR a loader layer is selected."""
+        if not self.layer_save_path and not self.use_existing_layer:
             QMessageBox.warning(
                 self.dlg,
                 "Save Location Required",
-                "Please choose where to save the layer first.\n\n"
-                "Go to the 'Upload' tab and click 'Choose Save Location...' to select "
-                "where to save your photo layer (e.g., in your project reference folder)."
+                "Please choose where to save the layer first, or select an existing "
+                "loader layer.\n\nGo to the 'Upload' tab and click 'Choose Save Location...' "
+                "to select where to save your photo layer, or use 'Or select a loader layer' "
+                "to pick an existing QGIS layer."
             )
             return False
         return True
+
+    def select_existing_photo_layer(self):
+        """Validate and use an existing QGIS layer as the photo layer."""
+        if not hasattr(self.dlg, 'comboBox_loader_layer'):
+            return
+
+        layer = None
+        if QgsMapLayerComboBox and isinstance(self.dlg.comboBox_loader_layer, QgsMapLayerComboBox):
+            layer = self.dlg.comboBox_loader_layer.currentLayer()
+        else:
+            layer = self.dlg.comboBox_loader_layer.currentData()
+
+        if layer is None:
+            QMessageBox.warning(
+                self.dlg,
+                "No Layer",
+                "Please select a layer from the list."
+            )
+            return
+
+        # Validate the layer schema
+        is_valid, missing = self.layer_manager.validate_photo_schema(layer)
+        if not is_valid:
+            QMessageBox.critical(
+                self.dlg,
+                "Invalid Layer Schema",
+                f"The selected layer does not match the Advanced Photo Importer schema.\n\n"
+                f"Missing fields: {', '.join(missing)}\n\n"
+                f"Please select another layer or create a new save location."
+            )
+            return
+
+        self.selected_loader_layer = layer
+        self.use_existing_layer = True
+        self.layer_save_path = None
+
+        # Update UI
+        self.dlg.lineEdit_save_location.setText(f"Existing layer: {layer.name()}")
+        self.dlg.set_import_status(True, f"Loader layer selected: {layer.name()}")
+
+        # Disable "Choose Save Location" button
+        if hasattr(self.dlg, 'pushButton_browse_save_location'):
+            self.dlg.pushButton_browse_save_location.setEnabled(False)
+
+        # Assign the photo layer
+        self.photo_layer = layer
+
+        # Connect styleChanged signal
+        try:
+            layer.styleChanged.disconnect(self._sync_label_settings_from_layer)
+        except (TypeError, RuntimeError, AttributeError):
+            pass
+        layer.styleChanged.connect(self._sync_label_settings_from_layer)
+
+        # Update photo list manager if it exists
+        if self.photo_list_manager:
+            self.photo_list_manager.setLayer(layer)
+            self.photo_list_manager.populate_list()
+
+        self.iface.messageBar().pushMessage(
+            "Loader Layer Selected",
+            f"Using existing layer: {layer.name()}",
+            level=Qgis.Success,
+            duration=3
+        )
+
+    def reset_loader_selection(self):
+        """Reset both save location and loader layer selection."""
+        self.use_existing_layer = False
+        self.selected_loader_layer = None
+        self.layer_save_path = None
+        self.photo_layer = None
+
+        if hasattr(self.dlg, 'lineEdit_save_location'):
+            self.dlg.lineEdit_save_location.clear()
+            self.dlg.lineEdit_save_location.setPlaceholderText(
+                "Click 'Choose Save Location...' to select where to save photos"
+            )
+        if hasattr(self.dlg, 'pushButton_browse_save_location'):
+            self.dlg.pushButton_browse_save_location.setEnabled(True)
+        if hasattr(self.dlg, 'comboBox_loader_layer'):
+            self.dlg.comboBox_loader_layer.setEnabled(True)
+        if hasattr(self.dlg, 'pushButton_select_loader_layer'):
+            self.dlg.pushButton_select_loader_layer.setEnabled(True)
+
+        if hasattr(self.dlg, 'set_import_status'):
+            self.dlg.set_import_status(False)
+
+        self.iface.messageBar().pushMessage(
+            "Selection Reset",
+            "Save location and loader layer selection have been reset.",
+            level=Qgis.Info,
+            duration=3
+        )
 
     def activate_open_photo_tool(self, checked):
         """Activates or deactivates the map tool for viewing photos."""
         # Detect existing photo layer if not already set
         if not self.photo_layer and checked:
             self._detect_existing_photo_layer()
-        
+
+        # ui_manager is only initialized when the dialog is first opened (run()).
+        # If the user clicks "See Photo" before opening the dialog, inform them.
+        if self.ui_manager is None:
+            if checked:
+                self.iface.messageBar().pushMessage(
+                    "See Photo",
+                    "Please open the Import dialog first (Upload tab) to initialize the photo viewer.",
+                    level=Qgis.Warning,
+                    duration=5
+                )
+                if hasattr(self, 'action_photo'):
+                    self.action_photo.setChecked(False)
+            return
+
         success = self.ui_manager.activate_open_photo_tool(checked, self.photo_layer, self.open_photo_tool)
         if not success and hasattr(self, 'action_photo'):
             self.action_photo.setChecked(False)
@@ -957,6 +1115,17 @@ class AdvancedPhotoImporter:
 
     def create_point_layer(self, output_uri=None):
         """Delegates to layer_manager to create or open a photo layer."""
+        # If a loader layer is already selected, reuse it directly
+        if self.use_existing_layer and self.selected_loader_layer and self.selected_loader_layer.isValid():
+            self.photo_layer = self.selected_loader_layer
+            if self.photo_layer and self.photo_layer.isValid():
+                try:
+                    self.photo_layer.styleChanged.disconnect(self._sync_label_settings_from_layer)
+                except (TypeError, RuntimeError, AttributeError):
+                    pass
+                self.photo_layer.styleChanged.connect(self._sync_label_settings_from_layer)
+            return self.photo_layer
+
         # Use the layer save path if provided
         if not output_uri:
             if self.layer_save_path:
@@ -1000,17 +1169,19 @@ class AdvancedPhotoImporter:
 
     def select_photo(self):
         """Opens a file dialog to select a single photo file."""
-        # Check if save location is set, if not prompt user
-        if not self.layer_save_path:
+        # Check if save location is set OR an existing loader layer is selected.
+        # Without either, photos have nowhere to be added.
+        if not self.layer_save_path and not self.use_existing_layer:
             QMessageBox.information(
                 self.dlg,
                 "Save Location Required",
-                "Please choose where to save the photo layer first.\n\n"
-                "This ensures your photos are saved to disk and not lost when you close QGIS."
+                "Please choose where to save the photo layer first, or select an existing "
+                "loader layer.\n\nThis ensures your photos are saved to disk and not lost "
+                "when you close QGIS."
             )
             self.select_layer_save_location()
-            # If user cancelled, return
-            if not self.layer_save_path:
+            # If user cancelled and no loader layer is selected, return
+            if not self.layer_save_path and not self.use_existing_layer:
                 return
         
         filepaths = self.file_selector.select_photo()
@@ -1022,17 +1193,19 @@ class AdvancedPhotoImporter:
 
     def select_folder(self):
         """Opens a folder dialog to select a directory containing photos."""
-        # Check if save location is set, if not prompt user
-        if not self.layer_save_path:
+        # Check if save location is set OR an existing loader layer is selected.
+        # Without either, photos have nowhere to be added.
+        if not self.layer_save_path and not self.use_existing_layer:
             QMessageBox.information(
                 self.dlg,
                 "Save Location Required",
-                "Please choose where to save the photo layer first.\n\n"
-                "This ensures your photos are saved to disk and not lost when you close QGIS."
+                "Please choose where to save the photo layer first, or select an existing "
+                "loader layer.\n\nThis ensures your photos are saved to disk and not lost "
+                "when you close QGIS."
             )
             self.select_layer_save_location()
-            # If user cancelled, return
-            if not self.layer_save_path:
+            # If user cancelled and no loader layer is selected, return
+            if not self.layer_save_path and not self.use_existing_layer:
                 return
         
         filepaths = self.file_selector.select_folder()
@@ -1179,7 +1352,19 @@ class AdvancedPhotoImporter:
             # Connect save location button (NEW)
             if hasattr(self.dlg, 'pushButton_browse_save_location'):
                 self.dlg.pushButton_browse_save_location.clicked.connect(self.select_layer_save_location)
-            
+
+            # Connect loader layer buttons
+            if hasattr(self.dlg, 'pushButton_select_loader_layer'):
+                self.dlg.pushButton_select_loader_layer.clicked.connect(self.select_existing_photo_layer)
+            if hasattr(self.dlg, 'pushButton_reset_loader'):
+                self.dlg.pushButton_reset_loader.clicked.connect(self.reset_loader_selection)
+
+            # Connect loader layer signals
+            if hasattr(self.dlg, 'loader_layer_validated'):
+                self.dlg.loader_layer_validated.connect(self.select_existing_photo_layer)
+            if hasattr(self.dlg, 'loader_selection_reset'):
+                self.dlg.loader_selection_reset.connect(self.reset_loader_selection)
+
             if hasattr(self.dlg, 'pushButton_browse_output'):
                 self.dlg.pushButton_browse_output.clicked.connect(self.select_output_shapefile)
             if hasattr(self.dlg, 'pushButton_apply_all_settings'):
