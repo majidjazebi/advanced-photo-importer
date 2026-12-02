@@ -395,6 +395,40 @@ class LayerManager:
             )
             return False
 
+    @staticmethod
+    def get_existing_photo_paths(layer):
+        """Return a set of photo file paths already present in the layer (field 'path')."""
+        if layer is None or not layer.isValid():
+            return set()
+        path_idx = layer.fields().indexOf('path')
+        if path_idx < 0:
+            return set()
+        return {
+            f.attribute('path')
+            for f in layer.getFeatures()
+            if f.attribute('path')
+        }
+
+    @staticmethod
+    def validate_photo_schema(layer):
+        """Checks that the layer contains all fields required by the module."""
+        if layer is None or not layer.isValid():
+            return False, ["Layer is invalid or None"]
+
+        required_fields = [
+            'path', 'latitude', 'longitude', 'direction', 'svg_icon',
+            'svg_icon_backup', 'visible', 'group', 'label_text',
+            'label_visible', 'label_offset_x', 'label_offset_y',
+            'photo_time', 'filterVisibility'
+        ]
+
+        missing = []
+        for field_name in required_fields:
+            if layer.fields().indexOf(field_name) < 0:
+                missing.append(field_name)
+
+        return (len(missing) == 0, missing)
+
     def zoom_to_100m_area(self, iface, lat, lon):
         """Zooms the map to a 100m x 100m area centered at the given coordinates."""
         map_canvas = iface.mapCanvas()

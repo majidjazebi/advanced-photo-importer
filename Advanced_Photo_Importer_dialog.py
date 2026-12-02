@@ -34,6 +34,12 @@ from qgis.PyQt.QtWidgets import (
 from .dependency_manager import DependencyManager
 from .qt_compat import AlignCenter, Horizontal, HLine, Sunken, StyledPanel, Bold
 
+try:
+    from qgis.gui import QgsMapLayerComboBox, QgsMapLayerProxyModel
+except ImportError:
+    QgsMapLayerComboBox = None
+    QgsMapLayerProxyModel = None
+
 
 class AdvancedPhotoImporterDialog(QDialog):
     """
@@ -44,6 +50,8 @@ class AdvancedPhotoImporterDialog(QDialog):
     apply_tolerance_clicked = pyqtSignal(float)
     export_plugin_state_clicked = pyqtSignal()
     import_plugin_state_clicked = pyqtSignal()
+    loader_layer_validated = pyqtSignal()
+    loader_selection_reset = pyqtSignal()
 
     IN_MEMORY_LAYER_NAME = "Photo Locations (In-Memory)"
 
@@ -77,10 +85,36 @@ class AdvancedPhotoImporterDialog(QDialog):
         # Connect close button in Settings tab
         self.pushButton_cancel.clicked.connect(self.reject)
 
+        # Connect loader layer widgets
+        if hasattr(self, 'pushButton_select_loader_layer'):
+            self.pushButton_select_loader_layer.clicked.connect(self._on_select_loader_layer)
+        if hasattr(self, 'pushButton_reset_loader'):
+            self.pushButton_reset_loader.clicked.connect(self._on_reset_loader_selection)
+
+
 
     def tr(self, message):
         """Helper for QCoreApplication translation."""
         return QCoreApplication.translate('AdvancedPhotoImporterDialog', message)
+
+    def refresh_loader_layers(self):
+        """Refresh the loader layer combo with the current QGIS project layers."""
+        if not hasattr(self, 'comboBox_loader_layer'):
+            return
+        try:
+            from qgis.core import QgsProject, QgsMapLayer
+            if QgsMapLayerComboBox and hasattr(self.comboBox_loader_layer, 'setProject'):
+                self.comboBox_loader_layer.setProject(QgsProject.instance())
+                self.comboBox_loader_layer.refresh()
+            else:
+                # Fallback: populate a plain QComboBox with vector layer names
+                self.comboBox_loader_layer.clear()
+                project = QgsProject.instance()
+                for layer in project.mapLayers().values():
+                    if isinstance(layer, QgsMapLayer) and layer.type() == QgsMapLayer.VectorLayer:
+                        self.comboBox_loader_layer.addItem(layer.name(), layer)
+        except Exception:
+            pass
 
     def set_import_status(self, save_location_set, message=None):
         """Update the status banner and enable/disable Step 2 based on whether Step 1 is complete."""
@@ -160,11 +194,12 @@ class AdvancedPhotoImporterDialog(QDialog):
         QGroupBox {
             border: 1px solid #b0c4b8;
             border-radius: 6px;
-            margin-top: 8px;
+            padding-top: 24px;
+            margin-top: 0px;
             background-color: #ffffff;
         }
         QGroupBox::title {
-            subcontrol-origin: margin;
+            subcontrol-origin: padding;
             left: 10px;
             padding: 0 5px;
             color: #1a6e2e;
@@ -175,11 +210,12 @@ class AdvancedPhotoImporterDialog(QDialog):
         QGroupBox {
             border: 1px solid #d8d8d8;
             border-radius: 6px;
-            margin-top: 8px;
+            padding-top: 24px;
+            margin-top: 0px;
             background-color: #f4f4f4;
         }
         QGroupBox::title {
-            subcontrol-origin: margin;
+            subcontrol-origin: padding;
             left: 10px;
             padding: 0 5px;
             color: #aaaaaa;
@@ -208,11 +244,12 @@ class AdvancedPhotoImporterDialog(QDialog):
             QGroupBox {
                 border: 1px solid #b0b0c8;
                 border-radius: 6px;
-                margin-top: 8px;
+                padding-top: 24px;
+                margin-top: 0px;
                 background-color: #ffffff;
             }
             QGroupBox::title {
-                subcontrol-origin: margin;
+                subcontrol-origin: padding;
                 left: 10px;
                 padding: 0 5px;
                 color: #2a4a8a;
@@ -220,7 +257,8 @@ class AdvancedPhotoImporterDialog(QDialog):
             }
         """)
         save_location_layout = QGridLayout(save_location_group)
-        save_location_layout.setContentsMargins(10, 14, 10, 10)
+        save_location_layout.setContentsMargins(10, 8, 10, 10)
+        save_location_layout.setVerticalSpacing(10)
 
         save_info_label = QLabel(self.tr(
             "Choose where to save the photo layer. This is required before importing photos.\n"
@@ -243,6 +281,58 @@ class AdvancedPhotoImporterDialog(QDialog):
         save_location_layout.addWidget(self.pushButton_browse_save_location, 1, 2)
 
         layout.addWidget(save_location_group)
+
+        # ── Loader Layer Selection (existing QGIS layer) ─────────────
+        loader_group = QGroupBox(self.tr("Or select a loader layer"))
+        loader_group.setStyleSheet("""
+            QGroupBox {
+                border: 1px solid #b0b0c8;
+                border-radius: 6px;
+                padding-top: 24px;
+                margin-top: 0px;
+                background-color: #ffffff;
+            }
+            QGroupBox::title {
+                subcontrol-origin: padding;
+                left: 10px;
+                padding: 0 5px;
+                color: #2a4a8a;
+                font-weight: bold;
+            }
+        """)
+        loader_layout = QGridLayout(loader_group)
+        loader_layout.setContentsMargins(10, 8, 10, 10)
+        loader_layout.setVerticalSpacing(10)
+
+        loader_info_label = QLabel(self.tr(
+            "Select an existing photo layer already loaded in QGIS.\n"
+            "The layer must contain the Advanced Photo Importer schema fields."
+        ))
+        loader_info_label.setWordWrap(True)
+        loader_info_label.setStyleSheet("color: #666; font-style: italic; margin-bottom: 4px;")
+        loader_layout.addWidget(loader_info_label, 0, 0, 1, 3)
+
+        self.comboBox_loader_layer = QgsMapLayerComboBox() if QgsMapLayerComboBox else QComboBox()
+        if QgsMapLayerComboBox and QgsMapLayerProxyModel:
+            self.comboBox_loader_layer.setFilters(QgsMapLayerProxyModel.VectorLayer)
+            self.comboBox_loader_layer.setAllowEmptyLayerName(True)
+        self.comboBox_loader_layer.setPlaceholderText(self.tr("No loader layer selected..."))
+
+        loader_layout.addWidget(self.comboBox_loader_layer, 1, 0, 1, 2)
+
+        self.pushButton_select_loader_layer = QPushButton(self.tr("Validate Layer"))
+        self.pushButton_select_loader_layer.setToolTip(
+            self.tr("Validate the selected layer's schema and use it as the photo layer")
+        )
+        loader_layout.addWidget(self.pushButton_select_loader_layer, 1, 2)
+
+        self.pushButton_reset_loader = QPushButton(self.tr("Reset Selection"))
+        self.pushButton_reset_loader.setToolTip(
+            self.tr("Reset both save location and loader layer selection")
+        )
+        loader_layout.addWidget(self.pushButton_reset_loader, 2, 0, 1, 3)
+
+        layout.addWidget(loader_group)
 
         # ── Status / Arrow Banner (between Step 1 and Step 2) ────────────────
         self.label_coordinate = QLabel(
@@ -268,8 +358,8 @@ class AdvancedPhotoImporterDialog(QDialog):
         self.step2_group.setEnabled(False)
         self.step2_group.setStyleSheet(self._STEP2_STYLE_DISABLED)
         step2_layout = QVBoxLayout(self.step2_group)
-        step2_layout.setContentsMargins(10, 14, 10, 10)
-        step2_layout.setSpacing(6)
+        step2_layout.setContentsMargins(10, 8, 10, 10)
+        step2_layout.setSpacing(10)
 
         # ---- A: Photo file / folder selection --------------------------------
         photo_grid = QGridLayout()
@@ -1042,4 +1132,12 @@ class AdvancedPhotoImporterDialog(QDialog):
         if color.isValid():
             self.buffer_color = color
             self.pushButton_buffer_color.setStyleSheet(f"background-color: {color.name()};")
+
+    def _on_select_loader_layer(self):
+        """Emit signal when the user validates a loader layer selection."""
+        self.loader_layer_validated.emit()
+
+    def _on_reset_loader_selection(self):
+        """Emit signal when the user resets the loader layer selection."""
+        self.loader_selection_reset.emit()
 
